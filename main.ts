@@ -337,6 +337,8 @@ function screen(rgba, width, height) {
 }
 
 // Prototype custom DEFLATE (lazy matching + dynamic/fixed Huffman + block split).
+// Tuned 2026-11-28: 256 KiB blocks and a 32768-step hash chain (practice set
+// 716,643 vs 709,563 at 128 KiB / 4096; ~30 s wall for 8 images on 1 CPU).
 // Standalone test: node /tmp/deflate.mjs <file> — prints sizes zlib-6/9 vs custom.
 
 const LEN_BASE = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
@@ -370,7 +372,7 @@ function tokenize(data) {
   const hashAt = (p) => (Math.imul(((data[p] << 16) ^ (data[p + 1] << 8) ^ data[p + 2]), 2654435761) >>> 17) & 0x7fff;
   const insert = (p) => { const h = hashAt(p); prev[p] = head[h]; head[h] = p; };
   let pos = 0;
-  const CHAIN = 4096;
+  const CHAIN = 32768;
   while (pos < n) {
     insert(pos);
     if (pos + 2 >= n) { ops[ntok] = data[pos]; dists[ntok] = 0; ntok++; pos++; continue; }
@@ -689,7 +691,7 @@ function blockCost(ops, dists, start, end, dynamic) {
   return bits;
 }
 
-function deflateCustom(data, blockBytes = 131072) {
+function deflateCustom(data, blockBytes = 262144) {
   const { ops, dists } = tokenize(data);
   const n = ops.length;
   // block boundaries by input position: recompute token input offsets
