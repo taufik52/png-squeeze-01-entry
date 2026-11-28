@@ -337,8 +337,6 @@ function screen(rgba, width, height) {
 }
 
 // Prototype custom DEFLATE (lazy matching + dynamic/fixed Huffman + block split).
-// Tuned 2026-11-28: 256 KiB blocks and a 32768-step hash chain (practice set
-// 716,643 vs 709,563 at 128 KiB / 4096; ~30 s wall for 8 images on 1 CPU).
 // Standalone test: node /tmp/deflate.mjs <file> — prints sizes zlib-6/9 vs custom.
 
 const LEN_BASE = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
@@ -372,7 +370,7 @@ function tokenize(data) {
   const hashAt = (p) => (Math.imul(((data[p] << 16) ^ (data[p + 1] << 8) ^ data[p + 2]), 2654435761) >>> 17) & 0x7fff;
   const insert = (p) => { const h = hashAt(p); prev[p] = head[h]; head[h] = p; };
   let pos = 0;
-  const CHAIN = 32768;
+  const CHAIN = 4096;
   while (pos < n) {
     insert(pos);
     if (pos + 2 >= n) { ops[ntok] = data[pos]; dists[ntok] = 0; ntok++; pos++; continue; }
@@ -691,7 +689,7 @@ function blockCost(ops, dists, start, end, dynamic) {
   return bits;
 }
 
-function deflateCustom(data, blockBytes = 262144) {
+function deflateCustom(data, blockBytes = +(process.env.BLOCK_BYTES || 131072)) {
   const { ops, dists } = tokenize(data);
   const n = ops.length;
   // block boundaries by input position: recompute token input offsets
@@ -728,6 +726,178 @@ function deflateCustom(data, blockBytes = 262144) {
   return out;
 }
 
+
+// ---------------- DP-lite optimal parse (own design) ----------------
+// Cost model from a token stream's Huffman lengths, then a backward DP
+// over {literal, longest-match} options; matches come from a hash-chain
+// search at every position (capped chain, early exit on a "nice" length).
+function costsFromTokens(ops, dists) {
+  const litFreq = new Uint32Array(286);
+  const distFreq = new Uint32Array(30);
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (op >= 0) litFreq[op]++;
+    else { litFreq[257 + LEN_CODE[-op]]++; distFreq[DIST_CODE[dists[i]]]++; }
+  }
+  litFreq[256]++;
+  const litLen = buildLengths(litFreq, 15);
+  const distLen = buildLengths(distFreq, 15);
+  // Symbols the model never saw are NOT free: price them at 15 bits, else
+  // the DP invents literals/matches the final tables would charge for.
+  const litCost = new Int32Array(286);
+  for (let i = 0; i < 286; i++) litCost[i] = litLen[i] || 15;
+  const lenCost = new Int32Array(259);
+  for (let l = 3; l <= 258; l++) {
+    const lc = LEN_CODE[l];
+    lenCost[l] = (litLen[257 + lc] || 15) + LEN_EXTRA[lc];
+  }
+  const distCost = new Int32Array(32769);
+  for (let d = 1; d <= 32768; d++) {
+    const dc = DIST_CODE[d];
+    distCost[d] = (distLen[dc] || 15) + DIST_EXTRA[dc];
+  }
+  return { litCost, lenCost, distCost };
+}
+
+const FMAX = 8;
+function findMatches(data, chainCap, niceLen) {
+  const n = data.length;
+  const lens = new Uint16Array(n);
+  const dists = new Int32Array(n);
+  const fLen = new Uint16Array(n * FMAX);
+  const fDist = new Int32Array(n * FMAX);
+  const fCnt = new Uint8Array(n);
+  const HSIZE = 1 << 15;
+  const head = new Int32Array(HSIZE).fill(-1);
+  const prev = new Int32Array(n);
+  for (let pos = 0; pos < n; pos++) {
+    const h = (Math.imul(((data[pos] << 16) ^ (data[pos + 1] << 8) ^ data[pos + 2]), 2654435761) >>> 17) & 0x7fff;
+    prev[pos] = head[h];
+    head[h] = pos;
+    if (pos + 2 >= n) continue;
+    const limit = pos > 32768 ? pos - 32768 : 0;
+    const maxLen = Math.min(258, n - pos);
+    let bestLen = 0, bestDist = 0;
+    let cand = prev[pos];
+    let steps = 0;
+    while (cand >= limit && steps < chainCap) {
+      if (bestLen < maxLen && data[cand + bestLen] === data[pos + bestLen]) {
+        let len = 0;
+        while (len < maxLen && data[cand + len] === data[pos + len]) len++;
+        if (len > bestLen) {
+          bestLen = len; bestDist = pos - cand;
+          const c = fCnt[pos];
+          if (c < FMAX) {
+            fLen[pos * FMAX + c] = len;
+            fDist[pos * FMAX + c] = pos - cand;
+            fCnt[pos] = c + 1;
+          }
+          if (len >= niceLen || len >= maxLen) break;
+        }
+      }
+      cand = prev[cand];
+      steps++;
+    }
+    lens[pos] = bestLen;
+    dists[pos] = bestDist;
+  }
+  return { lens, dists, fLen, fDist, fCnt };
+}
+
+function dpParse(data, fronts, costs, bstart, bend) {
+  const { litCost, lenCost, distCost } = costs;
+  const { fLen, fDist, fCnt } = fronts;
+  const cost = new Int32Array(bend - bstart + 1);
+  const choice = new Uint16Array(bend - bstart);
+  const choiceD = new Int32Array(bend - bstart);
+  for (let i = bend - 1; i >= bstart; i--) {
+    const j = i - bstart;
+    let best = litCost[data[i]] + cost[j + 1];
+    let ch = 0, chD = 0;
+    const cnt = fCnt[i];
+    for (let k = 0; k < cnt; k++) {
+      const L0 = fLen[i * FMAX + k];
+      if (L0 < 3) continue;
+      const L = Math.min(L0, bend - i);
+      if (L < 3) continue;
+      const d = fDist[i * FMAX + k];
+      const c = lenCost[L] + distCost[d] + cost[j + L];
+      if (c < best) { best = c; ch = L; chD = d; }
+    }
+    cost[j] = best;
+    choice[j] = ch;
+    choiceD[j] = chD;
+  }
+  // emit tokens
+  const ops = [];
+  const ds = [];
+  let i = bstart;
+  while (i < bend) {
+    const ch = choice[i - bstart];
+    if (ch === 0) { ops.push(data[i]); ds.push(0); i++; }
+    else { ops.push(-ch); ds.push(choiceD[i - bstart]); i += ch; }
+  }
+  return { ops: Int32Array.from(ops), dists: Int32Array.from(ds) };
+}
+
+function encodeTokens(ops, dists, data, blockBytes) {
+  const n = ops.length;
+  const bounds = [0];
+  {
+    let pos = 0;
+    for (let i = 0; i < n; i++) {
+      const adv = ops[i] >= 0 ? 1 : -ops[i];
+      pos += adv;
+      if (pos >= blockBytes * bounds.length && i + 1 < n) bounds.push(i + 1);
+    }
+  }
+  bounds.push(n);
+  const cap = data.length + 1024 + n;
+  const w = new BitWriter(cap);
+  for (let b = 0; b + 1 < bounds.length; b++) {
+    const s = bounds[b], e = bounds[b + 1];
+    const last = b + 2 === bounds.length;
+    const dyn = blockCost(ops, dists, s, e, true);
+    const fix = blockCost(ops, dists, s, e, false);
+    encodeBlock(w, ops, dists, s, e, last, dyn <= fix);
+  }
+  w.align();
+  const body = w.bytes();
+  const out = new Uint8Array(body.length + 6);
+  out[0] = 0x78; out[1] = 0xda;
+  out.set(body, 2);
+  const ad = adler32(data);
+  out[out.length - 4] = (ad >>> 24) & 255;
+  out[out.length - 3] = (ad >>> 16) & 255;
+  out[out.length - 2] = (ad >>> 8) & 255;
+  out[out.length - 1] = ad & 255;
+  return out;
+}
+
+function deflateDP(data, blockBytes) {
+  const chainCap = 512;
+  const niceLen = 258;
+  const iters = 3;
+  const { ops, dists } = tokenize(data);
+  let costs = costsFromTokens(ops, dists);
+  const fronts = findMatches(data, chainCap, niceLen);
+  let tok = null;
+  for (let it = 0; it < iters; it++) {
+    // DP per block segment
+    const allOps = [];
+    const allDs = [];
+    const n = data.length;
+    for (let bs = 0; bs < n; bs += blockBytes) {
+      const be = Math.min(n, bs + blockBytes);
+      const t = dpParse(data, fronts, costs, bs, be);
+      for (let i = 0; i < t.ops.length; i++) { allOps.push(t.ops[i]); allDs.push(t.dists[i]); }
+    }
+    tok = { ops: Int32Array.from(allOps), dists: Int32Array.from(allDs) };
+    if (it + 1 < iters) costs = costsFromTokens(tok.ops, tok.dists);
+  }
+  return encodeTokens(tok.ops, tok.dists, data, blockBytes);
+}
+
 // ---------------------------------------------------------------- main
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -735,7 +905,7 @@ for (const id of readdirSync(I).sort()) {
   const image = decodePng(new Uint8Array(readFileSync(join(I, id, 'image.png'))));
   const best = screen(image.rgba, image.w, image.h);
   const z9 = deflateSync(best.data, { level: 9, memLevel: 9 });
-  const mine = deflateCustom(best.data);
+  const mine = deflateDP(best.data, 262144);
   const zlib = mine.length <= z9.length ? mine : z9;
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'image.png'), pngOfForm(image.w, image.h, best.form, zlib));

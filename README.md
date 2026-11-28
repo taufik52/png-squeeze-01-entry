@@ -12,9 +12,9 @@ How it squeezes:
 
 - **Form selection** — for each image it tries palette (greedy nearest-neighbour ordering), greyscale, greyscale+alpha, RGB, RGBA, and the single-transparent-colour (`tRNS`) form, and keeps the smallest.
 - **Filter screening** — fixed filters 0–4, minimum-absolute-sum, adjacent-pair, and a per-row brute force (each row compressed with zlib level 4 over a 32 KB dictionary of the preceding raw bytes, as in the kit's scale compressor), screened at zlib level 6.
-- **DEFLATE** — a from-scratch lazy-matching compressor (3-byte hash chains, 32 KB window, 258-byte matches) with dynamic/fixed Huffman block selection, plus zlib level 9 as a fallback; the smaller of the two is emitted.
+- **DEFLATE** — a from-scratch optimal-parse compressor: a hash-chain search (chain 512, 32 KB window, 258-byte matches) records the frontier of length/distance pairs at each position, then a backward DP tries every frontier pair with a Huffman cost model re-estimated from the DP's own tokens, iterated 3 times, over 256 KiB blocks; plus zlib level 9 as a fallback; the smaller of the two is emitted per image.
 
-Practice-set score: **709,563** (kit baseline fixed-paeth: 420,399).
+Practice-set score: **734,247** (kit baseline fixed-paeth: 420,399).
 
 ## Run it
 
