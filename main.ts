@@ -290,7 +290,7 @@ function filtered(samples, width, height, bpp, choice) {
 
 // ---------------------------------------------------------------- forms
 const FILTERS_PALETTE = [0];
-const FILTERS_PALETTE_LUM = [0, 'minsum', 'brute'];
+const FILTERS_PALETTE_LUM = [0, 'minsum'];
 const FILTERS_CHANNELS = [0, 1, 2, 3, 4, 'minsum', 'pairs', 'brute'];
 function formsOf(rgba) {
   const { opaque, grey, colours } = analyse(rgba);
@@ -759,7 +759,7 @@ function costsFromTokens(ops, dists) {
   return { litCost, lenCost, distCost };
 }
 
-const FMAX = 8;
+const FMAX = 12;
 function findMatches(data, chainCap, niceLen) {
   const n = data.length;
   const lens = new Uint16Array(n);
@@ -875,7 +875,7 @@ function encodeTokens(ops, dists, data, blockBytes) {
 }
 
 function deflateDP(data, blockBytes) {
-  const chainCap = 512;
+  const chainCap = 256;
   const niceLen = 258;
   const iters = 3;
   const { ops, dists } = tokenize(data);
