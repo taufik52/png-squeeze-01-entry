@@ -290,7 +290,7 @@ function filtered(samples, width, height, bpp, choice) {
 
 // ---------------------------------------------------------------- forms
 const FILTERS_PALETTE = [0];
-const FILTERS_PALETTE_LUM = [0, 'minsum'];
+const FILTERS_PALETTE_LUM = [0, 'minsum', 'brute'];
 const FILTERS_CHANNELS = [0, 1, 2, 3, 4, 'minsum', 'pairs', 'brute'];
 function formsOf(rgba) {
   const { opaque, grey, colours } = analyse(rgba);
@@ -427,6 +427,39 @@ function tokenize(data) {
     }
   }
   return { ops: ops.subarray(0, ntok), dists: dists.subarray(0, ntok) };
+}
+
+// ---------------- tokenize reusing findMatches fronts (x1) ----------------
+// Same lazy-parse shape as tokenize(), but the match at each position comes
+// from the already-computed fronts (lens/dists) instead of a second,
+// deeper (CHAIN 4096) hash-chain walk. Only the initial cost model sees
+// the difference; the DP iterations re-derive costs from DP tokens.
+function tokenizeFast(data, fronts) {
+  const n = data.length;
+  const { lens, dists } = fronts;
+  const ops = new Int32Array(n + 16);
+  const ds = new Int32Array(n + 16);
+  let ntok = 0;
+  let pos = 0;
+  while (pos < n) {
+    if (pos + 2 >= n) { ops[ntok] = data[pos]; ds[ntok] = 0; ntok++; pos++; continue; }
+    const bestLen = lens[pos];
+    const bestDist = dists[pos];
+    if (bestLen >= 3 && bestLen < 64 && pos + 3 < n) {
+      // lazy: is the match at pos+1 better?
+      if (lens[pos + 1] > bestLen) {
+        ops[ntok] = data[pos]; ds[ntok] = 0; ntok++; pos++;
+        continue;
+      }
+    }
+    if (bestLen >= 3) {
+      ops[ntok] = -bestLen; ds[ntok] = bestDist; ntok++;
+      pos += bestLen;
+    } else {
+      ops[ntok] = data[pos]; ds[ntok] = 0; ntok++; pos++;
+    }
+  }
+  return { ops: ops.subarray(0, ntok), dists: ds.subarray(0, ntok) };
 }
 
 // ---------------- Huffman ----------------
@@ -759,7 +792,7 @@ function costsFromTokens(ops, dists) {
   return { litCost, lenCost, distCost };
 }
 
-const FMAX = 12;
+const FMAX = 8;
 function findMatches(data, chainCap, niceLen) {
   const n = data.length;
   const lens = new Uint16Array(n);
@@ -767,11 +800,11 @@ function findMatches(data, chainCap, niceLen) {
   const fLen = new Uint16Array(n * FMAX);
   const fDist = new Int32Array(n * FMAX);
   const fCnt = new Uint8Array(n);
-  const HSIZE = 1 << 15;
+  const HSIZE = 1 << 18;
   const head = new Int32Array(HSIZE).fill(-1);
   const prev = new Int32Array(n);
   for (let pos = 0; pos < n; pos++) {
-    const h = (Math.imul(((data[pos] << 16) ^ (data[pos + 1] << 8) ^ data[pos + 2]), 2654435761) >>> 17) & 0x7fff;
+    const h = (Math.imul(((data[pos] << 16) ^ (data[pos + 1] << 8) ^ data[pos + 2]), 2654435761) >>> 14) & 0x3ffff;
     prev[pos] = head[h];
     head[h] = pos;
     if (pos + 2 >= n) continue;
@@ -783,6 +816,13 @@ function findMatches(data, chainCap, niceLen) {
     while (cand >= limit && steps < chainCap) {
       if (bestLen < maxLen && data[cand + bestLen] === data[pos + bestLen]) {
         let len = 0;
+        const lim4 = maxLen - 3;
+        while (len < lim4) {
+          const a = (data[cand + len] << 24) | (data[cand + len + 1] << 16) | (data[cand + len + 2] << 8) | data[cand + len + 3];
+          const b = (data[pos + len] << 24) | (data[pos + len + 1] << 16) | (data[pos + len + 2] << 8) | data[pos + len + 3];
+          if (a !== b) break;
+          len += 4;
+        }
         while (len < maxLen && data[cand + len] === data[pos + len]) len++;
         if (len > bestLen) {
           bestLen = len; bestDist = pos - cand;
@@ -875,12 +915,12 @@ function encodeTokens(ops, dists, data, blockBytes) {
 }
 
 function deflateDP(data, blockBytes) {
-  const chainCap = 256;
-  const niceLen = 258;
+  const chainCap = 512;
+  const niceLen = 128;
   const iters = 3;
-  const { ops, dists } = tokenize(data);
-  let costs = costsFromTokens(ops, dists);
   const fronts = findMatches(data, chainCap, niceLen);
+  const { ops, dists } = tokenizeFast(data, fronts);
+  let costs = costsFromTokens(ops, dists);
   let tok = null;
   for (let it = 0; it < iters; it++) {
     // DP per block segment
